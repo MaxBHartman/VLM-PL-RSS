@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from ultralytics import YOLO 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml-ferret"))
 
@@ -32,14 +33,7 @@ DIOR_CLASSES = [
 XS_VID_CLASSES = ["bicycle-static", "bicycle-person", "car", "person"]  # exclude "ignore"
 
 
-def build_question(all_classes):
-    return f"""You are an expert remote-sensing aerial image classifier. Locate and classify all objects in the image belonging to the following classes: {all_classes}. 
-
-Return exactly each answer in form: LABEL_1: [x1, y1, x2, y2], LABEL_2: [x1, y1, x2, y2], ...
-"""
-
-
-def test_sample(image_path, tokenizer, model, image_processor, question):
+def run_vlm(image_path, tokenizer, model, image_processor, question):
     img = Image.open(image_path).convert("RGB")
     image_tensor = image_processor.preprocess(
         img, return_tensors="pt", do_resize=True, do_center_crop=False, size=[336, 336]
@@ -75,6 +69,265 @@ def test_sample(image_path, tokenizer, model, image_processor, question):
         output = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0].strip()
     return output
 
+
+def run_vlm_with_scores(image_path, tokenizer, model, image_processor, question):
+    """
+    Same as run_vlm but also returns per-token logits (scores) for the generated tokens.
+    Returns (output_text, scores_tuple) where scores_tuple is a tuple of tensors,
+    each of shape (1, vocab_size) for one generated token step.
+    """
+    img = Image.open(image_path).convert("RGB")
+    image_tensor = image_processor.preprocess(
+        img, return_tensors="pt", do_resize=True, do_center_crop=False, size=[336, 336]
+    )["pixel_values"][0]
+    image_tensor = image_tensor.unsqueeze(0).half().to(model.device)
+
+    if model.config.mm_use_im_start_end:
+        qs = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + "\n" + question
+    else:
+        qs = DEFAULT_IMAGE_TOKEN + "\n" + question
+
+    conv = conv_templates["ferret_v1"].copy()
+    conv.append_message(conv.roles[0], qs)
+    conv.append_message(conv.roles[1], None)
+    prompt = conv.get_prompt()
+
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt").unsqueeze(0).to(model.device)
+    gen_kwargs = dict(
+        do_sample=False,
+        max_new_tokens=512,
+        use_cache=True,
+        return_dict_in_generate=True,
+        output_scores=True,
+    )
+    input_token_len = input_ids.shape[1]
+
+    with torch.inference_mode():
+        out = model.generate(
+            input_ids,
+            images=image_tensor,
+            **gen_kwargs,
+        )
+    output_ids = out.sequences
+    output = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0].strip()
+    # out.scores: tuple of (batch=1, vocab_size) tensors, one per generated token
+    scores = getattr(out, "scores", ())
+    return output, scores
+
+
+def run_vlm_return_ids(image_path, tokenizer, model, image_processor, question):
+    """
+    Run VLM and return the full output token id sequence (prompt + generated) so callers can
+    decode specific positions. Returns (output_text, output_ids, input_token_len) where
+    output_ids is (1, seq_len) on model device.
+    """
+    img = Image.open(image_path).convert("RGB")
+    image_tensor = image_processor.preprocess(
+        img, return_tensors="pt", do_resize=True, do_center_crop=False, size=[336, 336]
+    )["pixel_values"][0]
+    image_tensor = image_tensor.unsqueeze(0).half().to(model.device)
+
+    if model.config.mm_use_im_start_end:
+        qs = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + "\n" + question
+    else:
+        qs = DEFAULT_IMAGE_TOKEN + "\n" + question
+
+    conv = conv_templates["ferret_v1"].copy()
+    conv.append_message(conv.roles[0], qs)
+    conv.append_message(conv.roles[1], None)
+    prompt = conv.get_prompt()
+
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt").unsqueeze(0).to(model.device)
+    input_token_len = input_ids.shape[1]
+
+    with torch.inference_mode():
+        output_ids = model.generate(
+            input_ids,
+            images=image_tensor,
+            do_sample=False,
+            max_new_tokens=512,
+            use_cache=True,
+        )
+        if hasattr(output_ids, "sequences"):
+            output_ids = output_ids.sequences
+
+    output = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0].strip()
+    return output, output_ids, input_token_len
+
+
+def run_vlm_with_entropy_all_layers(image_path, tokenizer, model, image_processor, question):
+    """
+    Run VLM and compute per-layer, per-position entropy for the full sequence.
+    Returns (output_text, entropy_by_layer_by_pos, input_token_len, num_vision) where
+    - entropy_by_layer_by_pos: tensor (num_layers, seq_len), entropy at each (layer, token position)
+    - input_token_len: prompt length (vision + text prompt)
+    - num_vision: number of vision token positions (from vision tower num_patches)
+    """
+    img = Image.open(image_path).convert("RGB")
+    image_tensor = image_processor.preprocess(
+        img, return_tensors="pt", do_resize=True, do_center_crop=False, size=[336, 336]
+    )["pixel_values"][0]
+    image_tensor = image_tensor.unsqueeze(0).half().to(model.device)
+
+    if model.config.mm_use_im_start_end:
+        qs = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + "\n" + question
+    else:
+        qs = DEFAULT_IMAGE_TOKEN + "\n" + question
+
+    conv = conv_templates["ferret_v1"].copy()
+    conv.append_message(conv.roles[0], qs)
+    conv.append_message(conv.roles[1], None)
+    prompt = conv.get_prompt()
+
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt").unsqueeze(0).to(model.device)
+    input_token_len = input_ids.shape[1]
+
+    num_vision = getattr(model.get_vision_tower(), "num_patches", None)
+    if num_vision is None:
+        num_vision = (336 // 14) ** 2
+
+    with torch.inference_mode():
+        output_ids = model.generate(
+            input_ids,
+            images=image_tensor,
+            do_sample=False,
+            max_new_tokens=512,
+            use_cache=True,
+        )
+        if hasattr(output_ids, "sequences"):
+            output_ids = output_ids.sequences
+
+    output = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0].strip()
+
+    with torch.inference_mode():
+        outputs = model(
+            input_ids=output_ids,
+            images=image_tensor,
+            output_hidden_states=True,
+            return_dict=True,
+        )
+
+    hidden_states_tuple = getattr(outputs, "hidden_states", None)
+    if hidden_states_tuple is None or len(hidden_states_tuple) == 0:
+        logits = outputs.logits
+        seq_len = logits.shape[1]
+        probs = torch.softmax(logits.float(), dim=-1)
+        log_probs = torch.log_softmax(logits.float(), dim=-1)
+        ent_full = -(probs * log_probs).sum(dim=-1).squeeze(0)
+        entropy_by_layer_by_pos = ent_full.unsqueeze(0)
+        return output, entropy_by_layer_by_pos, input_token_len, num_vision
+
+    seq_len = hidden_states_tuple[0].shape[1]
+    entropies_list = []
+    for layer_h in hidden_states_tuple[1:]:
+        logits_pos = model.lm_head(layer_h.squeeze(0))
+        probs = torch.softmax(logits_pos.float(), dim=-1)
+        log_probs = torch.log_softmax(logits_pos.float(), dim=-1)
+        ent = -(probs * log_probs).sum(dim=-1)
+        entropies_list.append(ent)
+    entropy_by_layer_by_pos = torch.stack(entropies_list, dim=0)
+    return output, entropy_by_layer_by_pos, input_token_len, num_vision
+
+
+def run_vlm_return_hidden_states(image_path, tokenizer, model, image_processor, question, img=None):
+    """
+    Run VLM and return per-layer hidden states for the full sequence (no entropy).
+    Returns (output_text, hidden_states, input_token_len, num_vision) where
+    hidden_states: tensor (num_layers, seq_len, hidden_size), float32, on CPU.
+    """
+    if not img and image_path:
+        img = Image.open(image_path).convert("RGB")
+    image_tensor = image_processor.preprocess(
+        img, return_tensors="pt", do_resize=True, do_center_crop=False, size=[336, 336]
+    )["pixel_values"][0]
+    image_tensor = image_tensor.unsqueeze(0).half().to(model.device)
+
+    if model.config.mm_use_im_start_end:
+        qs = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + "\n" + question
+    else:
+        qs = DEFAULT_IMAGE_TOKEN + "\n" + question
+
+    conv = conv_templates["ferret_v1"].copy()
+    conv.append_message(conv.roles[0], qs)
+    conv.append_message(conv.roles[1], None)
+    prompt = conv.get_prompt()
+
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt").unsqueeze(0).to(model.device)
+    input_token_len = input_ids.shape[1]
+    num_vision = getattr(model.get_vision_tower(), "num_patches", None) or (336 // 14) ** 2
+
+    with torch.inference_mode():
+        output_ids = model.generate(
+            input_ids,
+            images=image_tensor,
+            do_sample=False,
+            max_new_tokens=512,
+            use_cache=True,
+        )
+        if hasattr(output_ids, "sequences"):
+            output_ids = output_ids.sequences
+
+    output = tokenizer.batch_decode(output_ids[:, input_token_len:], skip_special_tokens=True)[0].strip()
+
+    with torch.inference_mode():
+        outputs = model(
+            input_ids=output_ids,
+            images=image_tensor,
+            output_hidden_states=True,
+            return_dict=True,
+        )
+
+    hidden_states_tuple = getattr(outputs, "hidden_states", None)
+    if hidden_states_tuple is None or len(hidden_states_tuple) <= 1:
+        return output, None, input_token_len, num_vision
+
+    # Stack transformer layers only (skip embed): (num_layers, seq_len, hidden_size)
+    layer_tensors = [h.squeeze(0).float().cpu() for h in hidden_states_tuple[1:]]
+    hidden_states = torch.stack(layer_tensors, dim=0)
+    return output, hidden_states, input_token_len, num_vision
+
+
+def get_yolo_results(image_path, yolo_model, conf_threshold=0.25):
+    """
+    Run YOLO on one image. Returns (proposal_pairs, prompt_text) where
+    proposal_pairs is a list of (label, [x1, y1, x2, y2]) and prompt_text
+    is the string to append to the verifier question (e.g. "car: [10, 20, 50, 80], person: [...]").
+    """
+    results = yolo_model.predict(
+        source=image_path,
+        conf=conf_threshold,
+        verbose=False,
+    )
+    proposal_pairs = []
+    parts = []
+    if not results:
+        return proposal_pairs, ""
+    result = results[0]
+    if len(result.boxes) == 0:
+        return proposal_pairs, "No proposed detections."
+    # Image size for scaling to 0-1000 (VLM expects 0-1000 for x, y)
+    orig_shape = getattr(result, "orig_shape", None)
+    if orig_shape is not None:
+        h, w = orig_shape[0], orig_shape[1]
+    else:
+        with Image.open(image_path) as img:
+            w, h = img.size
+    scale_x = 1000.0 / w if w else 1.0
+    scale_y = 1000.0 / h if h else 1.0
+    for box in result.boxes:
+        cls_id = int(box.cls[0])
+        label = result.names.get(cls_id, result.names[cls_id]) if isinstance(result.names, dict) else result.names[cls_id]
+        x1, y1, x2, y2 = box.xyxy[0].tolist()
+        proposal_pairs.append((label, [x1, y1, x2, y2]))
+        # Scale to 0-1000 for the VLM prompt
+        x1_s, y1_s = x1 * scale_x, y1 * scale_y
+        x2_s, y2_s = x2 * scale_x, y2 * scale_y
+        box_list = [round(x1_s, 1), round(y1_s, 1), round(x2_s, 1), round(y2_s, 1)]
+        parts.append(f"{label}: [{box_list[0]}, {box_list[1]}, {box_list[2]}, {box_list[3]}]")
+    prompt_text = ", ".join(parts)
+    return proposal_pairs, prompt_text
+
+
 def load_dataset(dataset_name, data_root=None, split="test"):
     """
     Load object detection dataset. Yields dicts:
@@ -100,7 +353,7 @@ def load_dataset(dataset_name, data_root=None, split="test"):
             anns_by_img.setdefault(iid, []).append(ann)
         for im in coco["images"]:
             iid = im["id"]
-            if split_ids is not None and str(iid) not in split_ids:
+            if split_ids is not None and iid not in split_ids:
                 continue
             file_name = im["file_name"]
             image_path = data_root / file_name
@@ -175,21 +428,42 @@ def load_dataset(dataset_name, data_root=None, split="test"):
         raise ValueError(f"Unknown dataset: {dataset_name}. Use 'DIOR' or 'XS-VID'.")
 
 
-def parse_model_output(output_text):
+def parse_model_output(output_text, as_verifier, proposal_pairs=None):
     """
     Parse VLM output into list of (label, [x1, y1, x2, y2]).
-    Accepts both "LABEL: [x1, y1, x2, y2]" and "LABEL [x1, y1, x2, y2]" (colon optional).
+    - If as_verifier: expects output like "Yes No No Yes", and proposal_pairs (list of (label, box))
+      from the detector; returns only proposals for which the VLM said Yes.
+    - If not verifier: parses "LABEL: [x1, y1, x2, y2]" (colon optional) from output_text.
     """
     result = []
-    # Colon optional: LABEL: [...] or LABEL [...]
-    pattern = re.compile(
-        r"(\w+(?:-\w+)*)\s*:?\s*\[\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\]",
-        re.IGNORECASE,
-    )
-    for m in pattern.finditer(output_text):
-        label = m.group(1).strip()
-        x1, y1, x2, y2 = float(m.group(2)), float(m.group(3)), float(m.group(4)), float(m.group(5))
-        result.append((label, [x1, y1, x2, y2]))
+    if as_verifier:
+        if not proposal_pairs:
+            return result
+        # Normalize to tokens: split on whitespace/punctuation, treat yes/no
+        tokens = re.split(r"[\s,.\n]+", output_text.strip().lower())
+        verdicts = []
+        for t in tokens:
+            if t in ("yes", "no"):
+                verdicts.append(t == "yes")
+            elif t.startswith("yes") or t == "y":
+                verdicts.append(True)
+            elif t.startswith("no") or t == "n":
+                verdicts.append(False)
+        # Pair by index: first verdict -> first proposal, etc.
+        for i, (label, box) in enumerate(proposal_pairs):
+            if i < len(verdicts) and verdicts[i]:
+                result.append((label, box))
+        return result
+    else:
+        # Colon optional: LABEL: [...] or LABEL [...]
+        pattern = re.compile(
+            r"(\w+(?:-\w+)*)\s*:?\s*\[\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\]",
+            re.IGNORECASE,
+        )
+        for m in pattern.finditer(output_text):
+            label = m.group(1).strip()
+            x1, y1, x2, y2 = float(m.group(2)), float(m.group(3)), float(m.group(4)), float(m.group(5))
+            result.append((label, [x1, y1, x2, y2]))
     return result
 
 
@@ -266,10 +540,26 @@ def main():
     parser.add_argument("--max-samples", type=int, default=None, help="Cap number of images to evaluate")
     parser.add_argument("--iou-threshold", type=float, default=0.15)
     parser.add_argument("--output-csv", type=str, default="ferret_object_detection_dior_results.csv", help="Output CSV path")
+    parser.add_argument("--as_verifier", action="store_true", default=True, help="Use VLM to verify YOLO proposals (default: True)")
+    parser.add_argument("--no_as_verifier", dest="as_verifier", action="store_false", help="Use VLM to detect directly instead of verifying")
     args = parser.parse_args()
 
     all_classes = DIOR_CLASSES if args.dataset == "DIOR" else XS_VID_CLASSES
-    question = build_question(all_classes)
+
+    as_verifier = args.as_verifier
+
+    if as_verifier:
+        question_template = f"""You are an expert remote-sensing aerial image verifier. You will receive locations of objects in the form LABEL_1: [x1, y1, x2, y2], LABEL_2: [x1, y1, x2, y2], ...
+These labels are from the following list: {all_classes}.
+For each proposed location, check the image and say whether the label at that location is correct. Reply with exactly one word per proposal: Yes or No, in order, separated by spaces.
+
+Here are the proposed locations and objects:
+"""
+    else:
+        question_template = f"""You are an expert remote-sensing aerial image classifier. Locate and classify all objects in the image belonging to the following classes: {all_classes}.
+
+Return exactly each answer in form: LABEL_1: [x1, y1, x2, y2], LABEL_2: [x1, y1, x2, y2], ...
+"""
 
     disable_torch_init()
     model_name = get_model_name_from_path(MODEL_PATH)
@@ -279,6 +569,7 @@ def main():
         model_name=model_name,
         device_map="cuda:0",
     )
+    yolo_model = YOLO("/home/maxh3/VLM-PL-RSS/runs/detect/runs/detect/xsvid_base5/weights/best.pt")
 
     dataset = load_dataset(args.dataset, data_root=args.data_root, split=args.split)
     total_tp, total_fp, total_fn = 0, 0, 0
@@ -302,9 +593,25 @@ def main():
             image_id = sample.get("image_id", Path(image_path).stem)
             gt_boxes = sample["boxes"]
             gt_labels = sample["labels"]
-            output = test_sample(image_path, tokenizer, model, image_processor, question)
-            pred_pairs = parse_model_output(output)
-            tp, fp, fn = verify_predictions(gt_boxes, gt_labels, pred_pairs, args.iou_threshold)
+
+            if as_verifier:
+                proposal_pairs, prompt_text = get_yolo_results(
+                    image_path=image_path, yolo_model=yolo_model
+                )
+                question = question_template + prompt_text
+            else:
+                proposal_pairs = None
+                question = question_template
+
+            output = run_vlm(image_path, tokenizer, model, image_processor, question)
+            pred_pairs = parse_model_output(
+                output, as_verifier=as_verifier, proposal_pairs=proposal_pairs
+            )
+            # print(output, pred_pairs, gt_labels)
+
+            tp, fp, fn = verify_predictions(
+                gt_boxes, gt_labels, pred_pairs, args.iou_threshold
+            )
             total_tp += tp
             total_fp += fp
             total_fn += fn
